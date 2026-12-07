@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Almost Had It</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1d322b; }
+  body { cursor: none; touch-action: none; font-family: Georgia, "Times New Roman", serif; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hud {
+    position: fixed; top: 18px; left: 22px; color: #f6ead8; pointer-events: none;
+    font-size: 15px; font-style: italic; letter-spacing: .02em; opacity: .6; user-select: none;
+  }
+  #hint {
+    position: fixed; left: 50%; bottom: 9vh; transform: translateX(-50%);
+    color: #f6ead8; opacity: .7; font-style: italic; pointer-events: none; transition: opacity 1.2s;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">dangle the orange…</div>
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const hintEl = document.getElementById('hint');
+let W, H, DPR, bg;
+
+// ---------- sprites ----------
+// foot: where the feet touch the ground, as a fraction of the image
+// ang:  the direction the pose reaches or looks, in degrees (0 = right, -90 = up, 90 = down)
+// role: 'ready' poses watch and wait, 'reach' poses are the snatch
+// face: which way the body faces (+1 right, -1 left, 0 front)
+const SPRITES = {
+  a1:  { foot: [0.60, 0.88], ang: -150, role: 'ready', face: -1 },
+  a2:  { foot: [0.55, 0.97], ang: 182,  role: 'reach', face: -1 },
+  a3:  { foot: [0.55, 0.84], ang: -10,  role: 'ready', face: 1 },
+  a4:  { foot: [0.55, 0.97], ang: -15,  role: 'reach', face: 1 },
+  a5:  { foot: [0.42, 0.97], ang: -105, role: 'ready', face: -1 },
+  a6:  { foot: [0.33, 0.98], ang: -100, role: 'reach', face: -1 },
+  a7:  { foot: [0.50, 0.95], ang: 55,   role: 'ready', face: 1 },
+  a8:  { foot: [0.55, 0.97], ang: 42,   role: 'reach', face: 1 },
+  b1:  { foot: [0.45, 0.95], ang: 25,   role: 'ready', face: 1 },
+  b3:  { foot: [0.45, 0.97], ang: 178,  role: 'reach', face: -1 },
+  b5:  { foot: [0.60, 0.95], ang: -28,  role: 'ready', face: 1 },
+  b6:  { foot: [0.45, 0.97], ang: 3,    role: 'reach', face: 1 },
+  b8:  { foot: [0.45, 0.96], ang: -90,  role: 'ready', face: 0 },
+  b9:  { foot: [0.37, 0.97], ang: -90,  role: 'reach', face: 0 },
+  b10: { foot: [0.45, 0.98], ang: -118, role: 'reach', face: -1 },
+  b11: { foot: [0.50, 0.90], ang: 125,  role: 'ready', face: -1 },
+};
+const SHEET_SCALE = { a: 1, b: 1.32 };   // the second sheet is drawn smaller
+for (const k in SPRITES) {
+  const im = new Image(); im.src = `img/p_${k}.png`;
+  SPRITES[k].img = im; SPRITES[k].k = SHEET_SCALE[k[0]];
+}
+// every drawing can be mirrored, which covers the other side
+const wrapDeg = a => ((a + 540) % 360) - 180;
+const POSES = [];
+for (const [n, p] of Object.entries(SPRITES)) for (const flip of [false, true]) {
+  if (flip && p.face === 0 && p.role === 'ready') continue;
+  POSES.push({ id: n + (flip ? 'f' : ''), n, flip, role: p.role, face: flip ? -p.face : p.face,
+    ang: wrapDeg(flip ? 180 - p.ang : p.ang) });
+}
+const orangeImg = new Image(); orangeImg.src = 'img/orange.png';
+
+// ---------- layout ----------
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  makeBg();
+}
+function star(c, x, y, r, n, inner) {
+  c.beginPath();
+  for (let i = 0; i < n * 2; i++) {
+    const a = i * Math.PI / n - Math.PI / 2, rr = i % 2 ? r * inner : r;
+    c.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr);
+  }
+  c.closePath(); c.fill();
+}
+function makeBg() {
+  bg = document.createElement('canvas');
+  bg.width = W * DPR; bg.height = H * DPR;
+  const b = bg.getContext('2d'); b.scale(DPR, DPR);
+  b.fillStyle = '#1d322b'; b.fillRect(0, 0, W, H);
+  const g = b.createRadialGradient(W / 2, H * 0.55, 50, W / 2, H * 0.55, Math.max(W, H) * 0.75);
+  g.addColorStop(0, 'rgba(40,70,58,.55)'); g.addColorStop(1, 'rgba(8,16,13,.6)');
+  b.fillStyle = g; b.fillRect(0, 0, W, H);
+  let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const count = Math.round(W * H / 22000);
+  for (let i = 0; i < count; i++) {
+    const x = rnd() * W, y = rnd() * H, t = rnd();
+    b.fillStyle = `rgba(214,82,40,${0.25 + rnd() * 0.45})`;
+    if (t < 0.18) star(b, x, y, 6 + rnd() * 9, 6, 0.42);
+    else if (t < 0.4) star(b, x, y, 3 + rnd() * 4, 4, 0.25);
+    else { b.beginPath(); b.arc(x, y, 1 + rnd() * 1.8, 0, 7); b.fill(); }
+  }
+}
+addEventListener('resize', resize); resize();
+
+// ---------- pointer / rod ----------
+const tip = { x: W * 0.62, y: H * 0.3 };
+const butt = { x: tip.x + 280, y: tip.y + 380 };
+let moved = false;
+addEventListener('pointermove', e => {
+  tip.x = e.clientX; tip.y = e.clientY;
+  if (!moved) { moved = true; hintEl.style.opacity = 0; }
+});
+addEventListener('pointerdown', e => { tip.x = e.clientX; tip.y = e.clientY; });
+
+// ---------- fishing line (verlet rope) ----------
+const SEGS = 9, SEG_LEN = 12;
+const rope = [];
+for (let i = 0; i <= SEGS; i++) rope.push({ x: tip.x, y: tip.y + i * SEG_LEN, px: tip.x, py: tip.y + i * SEG_LEN });
+function stepRope(dt) {
+  rope[0].x = rope[0].px = tip.x; rope[0].y = rope[0].py = tip.y;
+  for (let i = 1; i <= SEGS; i++) {
+    const p = rope[i];
+    const vx = (p.x - p.px) * 0.988, vy = (p.y - p.py) * 0.988;
+    p.px = p.x; p.py = p.y;
+    p.x += vx; p.y += vy + 1900 * dt * dt * (i === SEGS ? 1.6 : 1);
+  }
+  for (let k = 0; k < 8; k++) {
+    for (let i = 0; i < SEGS; i++) {
+      const a = rope[i], b = rope[i + 1];
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+      const diff = (d - SEG_LEN) / d;
+      if (i === 0) { b.x -= dx * diff; b.y -= dy * diff; }
+      else { a.x += dx * diff * 0.5; a.y += dy * diff * 0.5; b.x -= dx * diff * 0.5; b.y -= dy * diff * 0.5; }
+    }
+  }
+}
+function kickFruit(dx, dy) { const p = rope[SEGS]; p.px -= dx; p.py -= dy; }
+const fruit = () => {
+  // centre of the orange (it hangs a bit below the knot)
+  const a = rope[SEGS], b = rope[SEGS - 1];
+  const ang = Math.atan2(a.y - b.y, a.x - b.x);
+  const r = orangeSize() * 0.5;
+  return { x: a.x + Math.cos(ang) * r, y: a.y + Math.sin(ang) * r, ang };
+};
+const orangeSize = () => Math.max(46, Math.min(78, Math.min(W, H) * 0.085));
+
+// ---------- raccoon: sits in one spot, guesses where the orange is ----------
+const angDiff = (a, b) => Math.abs(wrapDeg(a - b));
+const ease = t => t * t * (3 - 2 * t);
+const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+const scaleRac = () => Math.max(0.45, Math.min(0.9, Math.min(W, H) / 980));
+const ground = () => ({ x: W * 0.5, y: H * 0.8 });   // where its feet rest, fixed
+const byId = id => POSES.find(p => p.id === id);
+
+const rac = {
+  cur: byId('b8'), from: null, tr: 1, dur: 0.3,   // pose shown, pose blending out, progress
+  queue: [],                                       // poses still to pass through
+  mode: 'idle', holdT: 0, nextGrab: 1.6,
+  aim: -90, err: 0, errTarget: 0, errT: 0, errDur: 2, opposite: false, tilt: 0,
+};
+
+// it knows exactly where the orange is now: no guessing error, no reaching the wrong way
+function newGuess() { rac.errT = 0; rac.errTarget = 0; rac.errDur = 1e9; rac.opposite = false; }
+
+// best pose of a role for an angle; a small bias keeps the current one, prefers originals
+function best(role, aim, keep) {
+  let bp = null, bs = 1e9;
+  for (const p of POSES) {
+    if (p.role !== role) continue;
+    const s = angDiff(aim, p.ang) + (p.flip ? 3 : 0) - (keep && p.id === keep.id ? 30 : 0);
+    if (s < bs) { bs = s; bp = p; }
+  }
+  return bp;
+}
+
+// walk round through the in-between ready poses, so a big turn is a sweep, not a jump
+function planTo(target, dur) {
+  const a0 = rac.cur.ang, span = wrapDeg(target.ang - a0);
+  const steps = [];
+  if (Math.abs(span) > 55) {
+    const mids = POSES.filter(p => p.role === 'ready' && p !== target && p !== rac.cur)
+      .map(p => ({ p, t: wrapDeg(p.ang - a0) / span }))
+      .filter(o => o.t > 0.15 && o.t < 0.85)
+      .sort((x, y) => x.t - y.t);
+    let lastT = 0;
+    for (const o of mids) if (o.t - lastT > 0.22) {
+      if (steps.length && steps[steps.length - 1].p.n === o.p.n) continue;
+      steps.push({ p: o.p, dur }); lastT = o.t;
+    }
+  }
+  steps.push({ p: target, dur });
+  rac.queue = steps;
+}
+
+function stepRaccoon(dt) {
+  const F = fruit(), G = ground(), sc = scaleRac();
+  const chest = { x: G.x, y: G.y - 150 * sc };
+  rac.errT += dt; if (rac.errT > rac.errDur) newGuess();
+  rac.err += wrapDeg(rac.errTarget - rac.err) * (1 - Math.exp(-dt * (rac.opposite ? 2.4 : 1.2)));
+
+  // it follows the orange closely, with just a touch of lag so the motion stays smooth
+  const truth = Math.atan2(F.y - chest.y, F.x - chest.x) * 180 / Math.PI;
+  rac.aim = wrapDeg(rac.aim + wrapDeg(truth + rac.err - rac.aim) * (1 - Math.exp(-dt * 3.5)));
+
+  // advance the blend; start the next pose in the queue when this one has landed
+  rac.tr = Math.min(1, rac.tr + dt / rac.dur);
+  if (rac.tr >= 1 && rac.queue.length) {
+    const nx = rac.queue.shift();
+    if (nx.p !== rac.cur) { rac.from = rac.cur; rac.cur = nx.p; rac.tr = 0; rac.dur = nx.dur; }
+  }
+  const settled = rac.tr >= 1 && !rac.queue.length;
+
+  if (rac.mode === 'idle') {
+    rac.nextGrab -= dt;
+    // only change pose when the current one no longer faces the orange well enough to reach it
+    const want = best('ready', rac.aim, rac.cur.role === 'ready' ? rac.cur : null);
+    if (settled && want !== rac.cur && angDiff(rac.aim, rac.cur.ang) > 30) planTo(want, 0.32);
+    // only snatch when the orange is close enough to grab; otherwise just sit and watch it
+    const dist = Math.hypot(F.x - chest.x, F.y - chest.y);
+    if (dist > 320 * sc) rac.nextGrab = Math.max(rac.nextGrab, 0.5);
+    if (settled && rac.nextGrab <= 0) {
+      // snatch: a quick move into the matching reach pose
+      const reach = best('reach', rac.aim);
+      if (angDiff(reach.ang, rac.cur.ang) < 70) {
+        rac.queue = [{ p: reach, dur: 0.17 }]; rac.mode = 'strike';
+      } else rac.nextGrab = 0.4;
+    }
+  } else if (rac.mode === 'strike') {
+    if (settled) { rac.mode = 'hold'; rac.holdT = 0.22 + Math.random() * 0.2; poke(F, G, sc); }
+  } else if (rac.mode === 'hold') {
+    rac.holdT -= dt;
+    if (rac.holdT <= 0) {
+      planTo(best('ready', rac.aim), 0.34);
+      rac.mode = 'idle'; rac.nextGrab = 1.2 + Math.random() * 1.8;
+    }
+  }
+
+  // lean so the pose's reach lines up with the orange, covering the gap between drawings
+  // (small differences are ignored, so the swinging orange doesn't make it twitch)
+  let off = wrapDeg(rac.aim - rac.cur.ang); off = Math.sign(off) * Math.max(0, Math.abs(off) - 6);
+  const want = Math.max(-0.22, Math.min(0.22, off * Math.PI / 180 * 0.7));
+  rac.tilt += (want - rac.tilt) * (1 - Math.exp(-dt * 2.5));
+}
+
+// the snatch swishes the air; if it was anywhere near, the orange gets knocked
+function poke(F, G, sc) {
+  const a = rac.cur.ang * Math.PI / 180, chest = { x: G.x, y: G.y - 150 * sc };
+  const paw = { x: chest.x + Math.cos(a) * 190 * sc, y: chest.y + Math.sin(a) * 190 * sc };
+  const dx = F.x - paw.x, dy = F.y - paw.y, d = Math.hypot(dx, dy);
+  if (d < 110 * sc) kickFruit(dx / (d || 1) * 5, dy / (d || 1) * 5);
+}
+
+// draw one pose standing on the ground line
+function drawPose(p, alpha, sx, sy, rot) {
+  const S = SPRITES[p.n]; if (!S.img.complete || !S.img.naturalWidth || alpha <= 0.01) return;
+  const G = ground(), s = scaleRac() * S.k, w = S.img.naturalWidth * s, h = S.img.naturalHeight * s;
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, alpha);
+  ctx.translate(G.x, G.y);
+  ctx.rotate(rot);
+  ctx.scale((p.flip ? -1 : 1) * sx, sy);
+  ctx.drawImage(S.img, -S.foot[0] * w, -S.foot[1] * h, w, h);
+  ctx.restore();
+}
+
+function drawRaccoon(time) {
+  const G = ground(), sc = scaleRac();
+  ctx.fillStyle = 'rgba(0,0,0,.28)';
+  ctx.beginPath(); ctx.ellipse(G.x, G.y, 120 * sc, 13 * sc + 4, 0, 0, 7); ctx.fill();
+
+  const breathe = 1 + Math.sin(time * 2.4) * 0.006;   // just breathing, no idle swaying
+  const sway = 0;
+  const blending = rac.from && rac.tr < 1;
+  if (!blending) { drawPose(rac.cur, 1, 1, breathe, rac.tilt + sway); return; }
+
+  const t = ease(rac.tr), dip = Math.sin(Math.PI * rac.tr);
+  const fast = rac.dur < 0.2;                      // a snatch stretches instead of crouching
+  const sy = breathe * (fast ? 1 + 0.04 * dip : 1 - 0.05 * dip);
+  const sxBase = fast ? 1 - 0.02 * dip : 1 + 0.025 * dip;
+  // turning from one side to the other squeezes through a side-on moment
+  const turning = rac.from.face * rac.cur.face < 0;
+  const outSx = turning ? sxBase * (1 - 0.7 * Math.min(1, t * 2)) : sxBase;
+  const inSx = turning ? sxBase * (0.3 + 0.7 * Math.max(0, t * 2 - 1)) : sxBase;
+  const swing = Math.max(-0.2, Math.min(0.2, wrapDeg(rac.cur.ang - rac.from.ang) * Math.PI / 180 * 0.12));
+  // the body moves through the whole change, but the drawings swap in a short window in the
+  // middle: the new one is solid underneath before the old one fades, so there's no ghosting
+  const f = ease(Math.min(1, Math.max(0, (rac.tr - 0.38) / 0.24)));
+  drawPose(rac.cur, f * 3, inSx, sy, rac.tilt + sway - swing * (1 - t));
+  drawPose(rac.from, 1 - f, outSx, sy, rac.tilt + sway + swing * t);
+}
+
+function drawLineAndFruit() {
+  ctx.strokeStyle = 'rgba(246,234,216,.75)'; ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.moveTo(rope[0].x, rope[0].y);
+  for (let i = 1; i <= SEGS; i++) ctx.lineTo(rope[i].x, rope[i].y);
+  ctx.stroke();
+  if (!orangeImg.complete || !orangeImg.naturalWidth) return;
+  const a = rope[SEGS], b = rope[SEGS - 1];
+  const ang = Math.atan2(a.y - b.y, a.x - b.x) - Math.PI / 2;
+  const s = orangeSize() / orangeImg.naturalWidth * 1.08;
+  const w = orangeImg.naturalWidth * s, h = orangeImg.naturalHeight * s;
+  ctx.save();
+  ctx.translate(a.x, a.y); ctx.rotate(ang);
+  ctx.drawImage(orangeImg, -0.63 * w, -0.02 * h, w, h);   // stem tip sits on the knot
+  ctx.restore();
+  ctx.fillStyle = '#f6ead8'; ctx.beginPath(); ctx.arc(a.x, a.y, 1.8, 0, 7); ctx.fill();
+}
+
+function drawRod() {
+  const T = tip, B = butt;
+  const dx = T.x - B.x, dy = T.y - B.y, len = Math.hypot(dx, dy) || 1;
+  // slight bend: the tip droops under the orange's weight
+  const sag = Math.min(26, len * 0.06);
+  const cx = (T.x + B.x) / 2, cy = (T.y + B.y) / 2 + sag;
+  const at = t => ({
+    x: (1 - t) * (1 - t) * B.x + 2 * (1 - t) * t * cx + t * t * T.x,
+    y: (1 - t) * (1 - t) * B.y + 2 * (1 - t) * t * cy + t * t * T.y,
+  });
+  ctx.lineCap = 'round';
+  const N = 26;
+  for (let i = 0; i < N; i++) {
+    const t0 = i / N, t1 = (i + 1) / N, p0 = at(t0), p1 = at(t1);
+    const grip = t0 < 0.22;
+    ctx.strokeStyle = grip ? (i % 2 ? '#c69b6d' : '#b98b5c') : `rgb(${120 - t0 * 30},${74 - t0 * 20},${40 - t0 * 10})`;
+    ctx.lineWidth = grip ? 12 - t0 * 8 : 8.5 - t0 * 7;
+    ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.stroke();
+  }
+  // line guides
+  ctx.strokeStyle = '#d9c7a8'; ctx.lineWidth = 1.2;
+  for (const t of [0.45, 0.65, 0.82, 0.95]) {
+    const p = at(t); ctx.beginPath(); ctx.arc(p.x, p.y + 3, 2.2, 0, 7); ctx.stroke();
+  }
+  // reel
+  const r = at(0.25);
+  ctx.fillStyle = '#3b2a1e'; ctx.beginPath(); ctx.arc(r.x + 4, r.y + 12, 11, 0, 7); ctx.fill();
+  ctx.fillStyle = '#e0a24a'; ctx.beginPath(); ctx.arc(r.x + 4, r.y + 12, 6, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#3b2a1e'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(r.x + 4, r.y + 12); ctx.lineTo(r.x + 15, r.y + 20); ctx.stroke();
+  // line running down the rod to the reel
+  ctx.strokeStyle = 'rgba(246,234,216,.45)'; ctx.lineWidth = 0.8;
+  ctx.beginPath(); ctx.moveTo(r.x + 4, r.y + 6);
+  for (let t = 0.3; t <= 1.001; t += 0.05) { const p = at(t); ctx.lineTo(p.x, p.y + 3); }
+  ctx.stroke();
+}
+
+// ---------- loop ----------
+let last = performance.now(), acc = 0;
+function frame(now) {
+  let dt = Math.min(0.05, (now - last) / 1000); last = now;
+  // idle sway before the first move so the orange isn't frozen
+  if (!moved) { tip.x = W * 0.62 + Math.sin(now / 900) * 40; tip.y = H * 0.3 + Math.sin(now / 1300) * 15; }
+  // rod butt follows lazily, so the rod swings with your hand
+  const bx = tip.x + Math.min(320, W * 0.28), by = tip.y + Math.min(420, H * 0.42);
+  const kb = 1 - Math.exp(-dt * 7);
+  butt.x += (bx - butt.x) * kb; butt.y += (by - butt.y) * kb;
+
+  acc += dt;
+  while (acc >= 1 / 120) { stepRope(1 / 120); acc -= 1 / 120; }
+  stepRaccoon(dt);
+
+  ctx.drawImage(bg, 0, 0, W, H);
+  drawRaccoon(now / 1000);
+  drawLineAndFruit();
+  drawRod();
+  requestAnimationFrame(frame);
+}
+newGuess();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
